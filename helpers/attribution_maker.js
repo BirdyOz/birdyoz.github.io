@@ -7,11 +7,34 @@
 
 /*jshint esversion: 8 */
 
-const ATTRIBUTION_MAKER_VERSION = "20260721";
+const ATTRIBUTION_MAKER_VERSION = "20261110";
 console.info(
   `[Attribution Maker] JS version ${ATTRIBUTION_MAKER_VERSION}`,
   document.currentScript ? document.currentScript.src : "",
 );
+
+function commonsFileTitle(value) {
+  try {
+    const url = new URL(value);
+    const host = url.hostname;
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return "";
+    if (host === "commons.wikimedia.org" || host === "wikipedia.org" || host.endsWith(".wikipedia.org")) {
+      for (const [raw, prefix] of [[url.hash.slice(1), "/media/File:"], [url.pathname, "/wiki/File:"]]) {
+        const part = decodeURIComponent(raw);
+        if (part.startsWith(prefix) && part.slice(prefix.length).trim()) {
+          return "File:" + part.slice(prefix.length);
+        }
+      }
+    }
+    if (host === "upload.wikimedia.org") {
+      const match = url.pathname.match(/^\/wikipedia\/commons\/(thumb\/)?[0-9a-f]\/[0-9a-f]{2}\/([^/]+)(\/[^/]+)?$/);
+      if (match && Boolean(match[1]) === Boolean(match[3])) return "File:" + decodeURIComponent(match[2]);
+    }
+  } catch (error) {
+    // Invalid URL or percent encoding.
+  }
+  return "";
+}
 
 $(function () {
   $('[data-toggle="tooltip"]').tooltip(); // Enable Bootstrap ToolTips
@@ -218,7 +241,14 @@ $(function () {
     url = new URL(url_string);
     console.log("@GB: url = ", url);
     am.url = url.searchParams.get("addr");
-    am.site = supported.find((item) => am.url.includes(item.baseurl));
+    const commonsTitle = commonsFileTitle(am.url);
+    am.site = supported.find((item) =>
+      item.name === "Wikimedia Commons" ? Boolean(commonsTitle) : (am.url || "").includes(item.baseurl)
+    );
+    if (!am.site) {
+      $(".unsupported-source-warning").show();
+      return;
+    }
     console.log("@GB: am.site = ", am.site);
 
     // Determine whether image or video.   Hide other display
@@ -450,51 +480,59 @@ $(function () {
       });
   }
 
-  // If I am Wikimedia
-  if (am.site.name == "Wikimedia Commons") {
-    // Get image ID
-    n = am.url.lastIndexOf("/");
-    id = am.url.substring(n + 1);
-
-    if (!id.includes("File:")) {
-      id = "File:" + id;
-    }
-    uri =
-      "https://en.wikipedia.org/w/api.php?action=query&format=json&prop=imageinfo&list=&meta=&iiprop=timestamp%7Cuser%7Cextmetadata%7Curl%7Cuserid&iilimit=1&iiurlwidth=720&origin=*&titles=" +
-      id;
-
-    $.getJSON(uri, function () {}).done(function (data) {
-      json = data.query.pages[-1];
-      console.log("@GB: json = ", json);
-      am.id = json.imageinfo[0].descriptionshorturl.split("=")[1];
-      am.image.preview = json.imageinfo[0].thumburl;
-      am.image.orig = json.imageinfo[0].descriptionshorturl;
-      am.attribution.username = json.imageinfo[0].user;
-      am.attribution.userUrl =
-        "https://commons.wikimedia.org/wiki/User:" +
-        am.attribution.username.replace(" ", "_");
-      am.image.alt = json.imageinfo[0].extmetadata.ObjectName.value;
-      am.image.download.large = am.image.download.small = am.image.preview; // Small image 720px wide
-
-      if (json.imageinfo[0].thumbwidth >= 720) {
-        am.image.download.large = json.imageinfo[0].responsiveUrls[2]; // Large image 1440px wide
-        am.image.preview = am.image.download.large;
-      }
-
-      am.site.licence = json.imageinfo[0].extmetadata.LicenseShortName.value;
-
-      // Exception for public domain images
+  if (am.site.name === "Wikimedia Commons") {
+    const api = new URL("https://commons.wikimedia.org/w/api.php");
+    api.search = new URLSearchParams({
+      action: "query", format: "json", formatversion: "2", prop: "imageinfo",
+      redirects: "1", iiprop: "extmetadata|url|mime", iiurlwidth: "720",
+      origin: "*", titles: commonsFileTitle(am.url),
+    });
+    const warn = () => $(".wikimedia-warning").show();
+    const plainText = (value) => new DOMParser().parseFromString(value || "", "text/html")
+      .body.textContent.replace(/\s+/g, " ").trim();
+    const httpUrl = (value, base) => {
       try {
-        am.site.licenceurl = json.imageinfo[0].extmetadata.LicenseUrl.value;
+        const parsed = new URL(value, base);
+        return ["http:", "https:"].includes(parsed.protocol) ? parsed.href : "";
       } catch (error) {
-        console.error("Error: " + error);
-        am.site.licenceurl = "https://en.wikipedia.org/wiki/Public_domain";
+        return "";
       }
+    };
 
-      id = slugify(id);
+    $.getJSON(api.href).done(function (response) {
+      const pages = response.query?.pages;
+      const info = pages?.length === 1 ? pages[0].imageinfo?.[0] : null;
+      const title = commonsFileTitle(info?.descriptionurl);
+      const preview = httpUrl(info?.thumburl || info?.url);
+      if (!title || !preview || !info.mime?.startsWith("image/")) return warn();
+
+      const meta = (key) => info.extmetadata?.[key]?.value || "";
+      const licence = plainText(meta("LicenseShortName"));
+      const licenceValue = meta("LicenseUrl");
+      const licenceLink = new DOMParser().parseFromString(licenceValue, "text/html")
+        .querySelector("a[href]")?.getAttribute("href");
+      const licenceUrl = httpUrl(licenceLink || licenceValue) ||
+        (licence.toLowerCase() === "public domain" ? am.site.siteurl + "wiki/Help:Public_domain" : "");
+      if (!licence || !licenceUrl) return warn();
+
+      const source = am.site.siteurl + "wiki/File:" + encodeURIComponent(title.slice(5).replace(/ /g, "_"));
+      const artist = new DOMParser().parseFromString(meta("Artist"), "text/html");
+      const profile = artist.querySelector("a[href]")?.getAttribute("href");
+      am.url = source;
+      am.id = slugify(title);
+      am.image.orig = source;
+      am.image.preview = preview;
+      am.image.download.small = preview;
+      am.image.download.large = httpUrl(info.url) || preview;
+      am.attribution.username = plainText(meta("Artist")) || "Unknown creator";
+      am.attribution.userUrl = (profile && httpUrl(profile, source)) || source;
+      am.image.alt = plainText(meta("ObjectName")) || plainText(meta("ImageDescription")) ||
+        title.slice(5).replace(/_/g, " ");
+      am.site.licence = licence;
+      am.site.licenceurl = licenceUrl;
       buildHTML();
       buildHistory();
-    });
+    }).fail(warn);
   }
 
   // If I am Openverse
@@ -1094,7 +1132,7 @@ $(function () {
       preview: am.image.preview,
       alt: am.image.alt,
       time: new Date().toLocaleString(),
-      attribution: `<small class="text-muted"><a href="${am.url}" target="_blank">${am.site.type}</a> by <a href="${am.attribution.userUrl}" target="_blank">${am.attribution.username}</a> ${imageSiteAttribution()}, <a href="${am.site.licenceurl}" target="_blank">${am.site.licence}</a>. Reproduced with permission on ${attributionDateMarkup(am.today)}</small>`,
+      attribution: `<small class="text-muted"><a href="${am.url}" target="_blank">${am.site.type}</a> by <a href="${commonsMarkup(am.attribution.userUrl)}" target="_blank">${commonsMarkup(am.attribution.username)}</a> ${imageSiteAttribution()}, <a href="${commonsMarkup(am.site.licenceurl)}" target="_blank">${commonsMarkup(am.site.licence)}</a>. Reproduced with permission on ${attributionDateMarkup(am.today)}</small>`,
       metadata: currentImageAttributionMetadata(),
       site: am.site.name,
     });
@@ -1299,6 +1337,10 @@ $(function () {
       .replace(/>/g, "&gt;");
   }
 
+  function commonsMarkup(value) {
+    return am.site.name === "Wikimedia Commons" ? escapeHtmlAttribute(value) : value;
+  }
+
   // Capture the minimum provider record needed to recover image attribution.
   function currentImageAttributionMetadata() {
     const providerKeys = {
@@ -1474,7 +1516,7 @@ $(function () {
     let snippet = `
     <img src="${
       am.image.preview
-    }" class="img-responsive img-fluid w-100" alt="${am.image.alt}"${imageAttributionDataAttributes(
+    }" class="img-responsive img-fluid w-100" alt="${commonsMarkup(am.image.alt)}"${imageAttributionDataAttributes(
       currentImageAttributionMetadata(),
     )}${
       am.title !== null ? ` title="${am.title}"` : ""
@@ -1490,12 +1532,8 @@ $(function () {
         }
             <a href="${am.url}" target="_blank">${
               am.site.type
-            }</a> by <a href="${am.attribution.userUrl}" target="_blank">${
-              am.attribution.username
-            }</a> ${imageSiteAttribution()}
-                <br><a href="${am.site.licenceurl}" target="_blank">${
-                  am.site.licence
-                }</a>. Reproduced with permission on ${attributionDateMarkup(
+            }</a> by <a href="${commonsMarkup(am.attribution.userUrl)}" target="_blank">${commonsMarkup(am.attribution.username)}</a> ${imageSiteAttribution()}
+                <br><a href="${commonsMarkup(am.site.licenceurl)}" target="_blank">${commonsMarkup(am.site.licence)}</a>. Reproduced with permission on ${attributionDateMarkup(
                   am.today,
                 )} ${
                   am.prefs.collapsed
@@ -1648,7 +1686,7 @@ $(function () {
   // If am.prefs.Org = uom, return Melb Uni embed code
   function vanillaSnippet(i) {
     let snippet = `
-    <img src="${am.image.preview}" style="width:100%" alt="${am.image.alt}"${imageAttributionDataAttributes(
+    <img src="${am.image.preview}" style="width:100%" alt="${commonsMarkup(am.image.alt)}"${imageAttributionDataAttributes(
       currentImageAttributionMetadata(),
     )}${
       am.title !== null ? ` title="${am.title}"` : ""
@@ -1659,11 +1697,7 @@ $(function () {
           ? `<details><summary style = 'font-size: 0.8em'>Show attribution</summary>`
           : ""
       }
-        <small><a href="${am.url}" target="_blank">Image</a> by <a href="${
-          am.attribution.userUrl
-        }" target="_blank">${am.attribution.username}</a> ${imageSiteAttribution()}, <a href="${
-          am.site.licenceurl
-        }" target="_blank">${am.site.licence}</a>. Reproduced with permission on ${attributionDateMarkup(
+        <small><a href="${am.url}" target="_blank">Image</a> by <a href="${commonsMarkup(am.attribution.userUrl)}" target="_blank">${commonsMarkup(am.attribution.username)}</a> ${imageSiteAttribution()}, <a href="${commonsMarkup(am.site.licenceurl)}" target="_blank">${commonsMarkup(am.site.licence)}</a>. Reproduced with permission on ${attributionDateMarkup(
           am.today,
         )}</small>
       ${am.prefs.collapsed ? `</details>` : ""}
@@ -1678,17 +1712,13 @@ $(function () {
     let snippet = `
     <img src="${
       am.image.preview
-    }" class="img-responsive img-fluid w-100" alt="${am.image.alt}"${imageAttributionDataAttributes(
+    }" class="img-responsive img-fluid w-100" alt="${commonsMarkup(am.image.alt)}"${imageAttributionDataAttributes(
       currentImageAttributionMetadata(),
     )}${
       am.title !== null ? ` title="${am.title}"` : ""
     } />
     <figcaption class="figure-caption text-muted small fw-lighter">
-        <small><a href="${am.url}" target="_blank">Image</a> by <a href="${
-          am.attribution.userUrl
-        }" target="_blank">${am.attribution.username}</a> ${imageSiteAttribution()}, <a href="${
-          am.site.licenceurl
-        }" target="_blank">${am.site.licence}</a>. Reproduced with permission on ${attributionDateMarkup(
+        <small><a href="${am.url}" target="_blank">Image</a> by <a href="${commonsMarkup(am.attribution.userUrl)}" target="_blank">${commonsMarkup(am.attribution.username)}</a> ${imageSiteAttribution()}, <a href="${commonsMarkup(am.site.licenceurl)}" target="_blank">${commonsMarkup(am.site.licence)}</a>. Reproduced with permission on ${attributionDateMarkup(
           am.today,
         )}</small>
     </figcaption>
@@ -1698,7 +1728,7 @@ $(function () {
 
   // Text only snippet
   function textSnippet() {
-    let snippet = `<small class="text-muted"><a href="${am.url}" target="_blank">${am.site.type}</a> by <a href="${am.attribution.userUrl}" target="_blank">${am.attribution.username}</a> ${imageSiteAttribution()}, <a href="${am.site.licenceurl}" target="_blank">${am.site.licence}</a>. Reproduced with permission on ${attributionDateMarkup(am.today)}</small>`;
+    let snippet = `<small class="text-muted"><a href="${am.url}" target="_blank">${am.site.type}</a> by <a href="${commonsMarkup(am.attribution.userUrl)}" target="_blank">${commonsMarkup(am.attribution.username)}</a> ${imageSiteAttribution()}, <a href="${commonsMarkup(am.site.licenceurl)}" target="_blank">${commonsMarkup(am.site.licence)}</a>. Reproduced with permission on ${attributionDateMarkup(am.today)}</small>`;
     return snippet;
   }
 
@@ -1707,7 +1737,7 @@ $(function () {
     let snippet = `
     <figure><img src="${
       am.image.preview
-    }" class="img-responsive img-fluid w-100" alt="${am.image.alt}"${imageAttributionDataAttributes(
+    }" class="img-responsive img-fluid w-100" alt="${commonsMarkup(am.image.alt)}"${imageAttributionDataAttributes(
       currentImageAttributionMetadata(),
     )}${
       am.title !== null ? ` title="${am.title}"` : ""
@@ -1715,11 +1745,7 @@ $(function () {
     <figcaption>
         <div style="font-size: 8pt; color:gray; background-color:white"><a href="${
           am.url
-        }" target="_blank">Image</a> by <a href="${
-          am.attribution.userUrl
-        }" target="_blank">${am.attribution.username}</a> ${imageSiteAttribution()}, <a href="${
-          am.site.licenceurl
-        }" target="_blank">${am.site.licence}</a>. Reproduced with permission on ${attributionDateMarkup(
+        }" target="_blank">Image</a> by <a href="${commonsMarkup(am.attribution.userUrl)}" target="_blank">${commonsMarkup(am.attribution.username)}</a> ${imageSiteAttribution()}, <a href="${commonsMarkup(am.site.licenceurl)}" target="_blank">${commonsMarkup(am.site.licence)}</a>. Reproduced with permission on ${attributionDateMarkup(
           am.today,
         )}</div>
     </figcaption></figure>`;
@@ -1742,7 +1768,7 @@ $(function () {
             <small class="text-muted small fw-lighter">
                 <!-- Start of Show/Hide interface, ID = ${am.id} -->
                 <a class="source-btn text-muted" data-toggle="collapse" data-bs-toggle="collapse" href="#show-${am.id}" role="button" aria-expanded="false" aria-controls="show-${am.id}">▽ Show attribution</a>
-                <div class="source collapse m-0 p-0" id="show-${am.id}">Video by <a href="${am.attribution.userUrl}">${am.attribution.username}</a> on <a href="${am.site.siteurl}" target="_blank">${am.site.name}</a>. <a href="${am.site.licenceurl}" target="_blank">${am.site.licence}</a>. Reproduced with permission on ${attributionDateMarkup(am.today)} </div>
+                <div class="source collapse m-0 p-0" id="show-${am.id}">Video by <a href="${commonsMarkup(am.attribution.userUrl)}">${commonsMarkup(am.attribution.username)}</a> on <a href="${am.site.siteurl}" target="_blank">${am.site.name}</a>. <a href="${commonsMarkup(am.site.licenceurl)}" target="_blank">${commonsMarkup(am.site.licence)}</a>. Reproduced with permission on ${attributionDateMarkup(am.today)} </div>
                 <!-- End of Show/Hide interface, ID = ${am.id} -->
             </small>
         </div>
@@ -1761,7 +1787,7 @@ $(function () {
     <div style="position: relative; padding-bottom: ${am.video.ratio}%;">
         <div id="yt-placeholder" class="vjs-tech" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%;"></div>
     </div>
-    <div style="text-align: right;"><small>${am.attribution.username} (${am.video.published}). <em>${am.title}</em> [Video]. YouTube. https://www.youtube.com/watch?v=${am.id}</small></div>
+    <div style="text-align: right;"><small>${commonsMarkup(am.attribution.username)} (${am.video.published}). <em>${am.title}</em> [Video]. YouTube. https://www.youtube.com/watch?v=${am.id}</small></div>
     </div>`;
     return snippet;
   }
@@ -1779,13 +1805,9 @@ $(function () {
     </div>
     <div style="text-align: right;"><small>${
       am.prefs.collapsed ? `<details><summary>Show attribution</summary>` : ""
-    }Video by <a href="${am.attribution.userUrl}">${
-      am.attribution.username
-    }</a> on <a href="${am.site.siteurl}" target="_blank">${
+    }Video by <a href="${commonsMarkup(am.attribution.userUrl)}">${commonsMarkup(am.attribution.username)}</a> on <a href="${am.site.siteurl}" target="_blank">${
       am.site.name
-    }</a>. <a href="${am.site.licenceurl}" target="_blank">${
-      am.site.licence
-    }</a>. Reproduced with permission on ${attributionDateMarkup(am.today)}${
+    }</a>. <a href="${commonsMarkup(am.site.licenceurl)}" target="_blank">${commonsMarkup(am.site.licence)}</a>. Reproduced with permission on ${attributionDateMarkup(am.today)}${
       am.prefs.collapsed ? `</details>` : ""
     }</small></div>
     </div>`;
@@ -1817,7 +1839,7 @@ $(function () {
                 <small class="text-muted small fw-lighter">
                     <!-- Start of Show/Hide interface, ID = ${am.id} -->
                     <a class="source-btn text-muted" data-toggle="collapse" data-bs-toggle="collapse" href="#show-${am.id}" role="button" aria-expanded="false" aria-controls="show-${am.id}">▽ Show attribution</a>
-                    <div class="source collapse m-0 p-0" id="show-${am.id}">Video by <a href="${am.attribution.userUrl}">${am.attribution.username}</a> on <a href="${am.site.siteurl}" target="_blank">${am.site.name}</a>. <a href="${am.site.licenceurl}" target="_blank">${am.site.licence}</a>. Reproduced with permission on ${attributionDateMarkup(am.today)} </div>
+                    <div class="source collapse m-0 p-0" id="show-${am.id}">Video by <a href="${commonsMarkup(am.attribution.userUrl)}">${commonsMarkup(am.attribution.username)}</a> on <a href="${am.site.siteurl}" target="_blank">${am.site.name}</a>. <a href="${commonsMarkup(am.site.licenceurl)}" target="_blank">${commonsMarkup(am.site.licence)}</a>. Reproduced with permission on ${attributionDateMarkup(am.today)} </div>
                     <!-- End of Show/Hide interface, ID = ${am.id} -->
                 </small>
             </div>
